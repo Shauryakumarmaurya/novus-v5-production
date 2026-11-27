@@ -4,8 +4,8 @@ services:
   redis:
     image: redis:7-alpine
     restart: always
-    ports:
-      - "6379:6379"
+    expose:
+      - "6379"
     volumes:
       - redis_data:/data
 
@@ -19,7 +19,7 @@ services:
       - REDIS_HOST=redis
       - FLASK_ENV=production
       - NOVUS_API_KEY=${NOVUS_API_KEY:?NOVUS_API_KEY must be set for production}
-      - CORS_ORIGINS=${CORS_ORIGINS:-https://novus-analytics.centralindia.cloudapp.azure.com}
+      - CORS_ORIGINS=${CORS_ORIGINS:-https://novus-analytics.indiasouthcentral.cloudapp.azure.com}
     expose:
       - "5001"
     volumes:
@@ -33,7 +33,7 @@ services:
     build: .
     restart: always
     deploy:
-      replicas: 10
+      replicas: 4
     env_file:
       - .env
     environment:
