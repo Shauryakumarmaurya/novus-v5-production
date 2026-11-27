@@ -52,31 +52,53 @@ def _extract_sector(soup: BeautifulSoup) -> str:
     return "General"
 
 
-def _fetch_peer_comparison(session: requests.Session, company_id: str, headers: dict, referer: str) -> list:
-    """Fetch the peer-comparison table (CMP, P/E, Mkt Cap, ROCE, quarterly
-    growth + sector median row) from Screener's peers API. Fail-soft.
+def _parse_peer_comparison(soup: BeautifulSoup) -> list:
+    """Parse the peer-comparison table (CMP, P/E, Mkt Cap, ROCE, quarterly
+    growth + sector median row) embedded in the company page. Fail-soft.
 
-    The endpoint is an XHR fragment: it 429s unless the call rides the SAME
-    keep-alive session as the company-page request, with browser AJAX headers.
+    Screener ships this table inside #peers-table-placeholder; its
+    /api/company/<id>/peers/ endpoint is POST-only and 403s anonymous callers.
+    Sector-specific "key insights" columns are skipped so every company yields
+    the same metric columns.
     """
     try:
-        import time as _time
-        _time.sleep(1.5)  # politeness gap between page load and XHR, like a browser
-        url = f"https://www.screener.in/api/company/{company_id}/peers/"
-        xhr_headers = {
-            **headers,
-            "Referer": referer,
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "text/html, */*; q=0.01",
-        }
-        res = session.get(url, headers=xhr_headers, timeout=10)
-        res.raise_for_status()
-        df_list = pd.read_html(StringIO(res.text))
-        if not df_list:
+        placeholder = soup.find(id="peers-table-placeholder")
+        table = placeholder.find("table") if placeholder else None
+        if not table:
             return []
-        return clean_dataframe(df_list[0])
+
+        columns = None
+        rows = []
+        for tr in table.find_all("tr"):
+            cells = tr.find_all(["th", "td"])
+            if columns is None:
+                if any(c.get_text(strip=True) == "Company" for c in cells):
+                    columns = []
+                    for c in cells:
+                        if c.get("data-column-group"):
+                            columns.append(None)
+                            continue
+                        label = c.find(class_="underline-link")
+                        unit = c.find(class_="ink-600")
+                        if label:
+                            name = f"{label.get_text(strip=True)} {unit.get_text(strip=True) if unit else ''}"
+                        else:
+                            name = c.get_text(" ", strip=True)
+                        name = name.replace("\xa0", " ").strip()
+                        columns.append("Name" if name == "Company" else (name or None))
+                continue
+            if len(cells) != len(columns):
+                continue
+            row = {
+                col: cell.get_text(" ", strip=True)
+                for col, cell in zip(columns, cells)
+                if col
+            }
+            if row.get("Name"):
+                rows.append(row)
+        return rows
     except Exception as e:
-        logger.warning(f"Could not fetch peer comparison: {e}")
+        logger.warning(f"Could not parse peer comparison: {e}")
         return []
 
 
@@ -94,8 +116,8 @@ def fetch_screener_tables(ticker: str) -> Dict[str, Any]:
         "Accept-Language": "en-US,en;q=0.5"
     }
     
-    # A Session keeps cookies + the keep-alive connection: required for the
-    # peers XHR endpoint, and closer to real browser behavior overall.
+    # A Session keeps cookies + the keep-alive connection, closer to real
+    # browser behavior.
     session = requests.Session()
     try:
         response = session.get(url, headers=headers, timeout=15)
@@ -190,13 +212,9 @@ def fetch_screener_tables(ticker: str) -> Dict[str, Any]:
             logger.warning(f"Could not parse table {title} for {ticker}: {e}")
 
     # ── Peer comparison (valuation + profitability vs sector, incl. median) ──
-    # NOTE: the peers endpoint keys on data-warehouse-id, NOT data-company-id
-    # (the latter returns an unrelated default peer set).
-    warehouse_match = re.search(r'data-warehouse-id="(\d+)"', response.text)
-    if warehouse_match:
-        peer_rows = _fetch_peer_comparison(session, warehouse_match.group(1), headers, referer=url)
-        if peer_rows:
-            results["Peer Comparison"] = peer_rows
+    peer_rows = _parse_peer_comparison(soup)
+    if peer_rows:
+        results["Peer Comparison"] = peer_rows
 
     return {
         "ticker": ticker,

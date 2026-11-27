@@ -2,7 +2,7 @@
 # Novus Start Script — run this once after any reboot or sleep
 # Double-click from Finder or run: bash scripts/novus_start.sh
 
-REPO="/Users/shauryaiitd/Desktop/giga-finanalytix copy 2"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PYTHON="$REPO/venv/bin/python3"
 
 echo "🚀 Starting Novus FinLLM services..."
