@@ -33,6 +33,9 @@ class ToolRegistry:
 
     def __init__(self):
         self._tools: dict[str, Tool] = {}
+        # Full (untruncated) results, so post-answer grounding checks see
+        # exactly what each tool returned.
+        self.call_log: list[dict] = []
 
     def register(self, tool: Tool) -> "ToolRegistry":
         self._tools[tool.name] = tool
@@ -59,10 +62,13 @@ class ToolRegistry:
         try:
             result = tool.handler(**arguments)
             if isinstance(result, (dict, list)):
-                return json.dumps(result, ensure_ascii=False, default=str)
-            return str(result)
+                result = json.dumps(result, ensure_ascii=False, default=str)
+            else:
+                result = str(result)
         except Exception as e:
-            return json.dumps({"error": str(e)})
+            result = json.dumps({"error": str(e)})
+        self.call_log.append({"name": name, "arguments": arguments, "result": result})
+        return result
 
     def list_tools(self) -> list[str]:
         return list(self._tools.keys())
@@ -437,6 +443,30 @@ def build_memory_tools(ticker: str) -> "ToolRegistry":
     return reg
 
 
+def build_live_filing_tools(corpus) -> list[Tool]:
+    """Tools over a live_filings.LiveCorpus (tickers with no ingested documents)."""
+    return [
+        Tool(
+            name="get_recent_announcements",
+            description=(
+                "List the company's recent NSE corporate announcements (date, "
+                "subject, exchange summary, attachment URL, chunk_id), newest "
+                "first. Use for 'what's new', results dates, dividends, board "
+                "meetings, management changes, orders, ratings, M&A. Optional "
+                "query narrows to matching announcements."
+            ),
+            parameters=_schema({
+                "query": ("string", False, "Optional topic filter, e.g. 'dividend' or 'acquisition'"),
+                "limit": ("integer", False, "1-20, default 8"),
+            }),
+            handler=lambda query="", limit=8: (
+                corpus.announcements(query, max(1, min(int(limit), 20)))
+                or {"result": "No NSE announcements were fetched for this company."}
+            ),
+        ),
+    ]
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Tool Implementations (Pure Python — no LLM involvement)
 # ═══════════════════════════════════════════════════════════════════════════
@@ -505,18 +535,22 @@ def _search_doc(
             target_fiscal_year=target_years,
         )
         if results:
-            return [
-                {
+            hits = []
+            for r in results:
+                meta = r.get("metadata") or {}
+                hit = {
                     "passage": r["text"][:1000],
                     "score": r["relevance"],
-                    "position": "rag_chunk",
+                    "position": "live_filing" if meta.get("source_mode") == "live_fetch" else "rag_chunk",
                     "chunk_id": r.get("chunk_id"),
-                    "doc_id": (r.get("metadata") or {}).get("filename"),
-                    "page": (r.get("metadata") or {}).get("page"),
-                    "section": (r.get("metadata") or {}).get("section"),
+                    "doc_id": meta.get("filename"),
+                    "page": meta.get("page"),
+                    "section": meta.get("section"),
                 }
-                for r in results
-            ]
+                if meta.get("url"):
+                    hit["url"] = meta["url"]
+                hits.append(hit)
+            return hits
 
     # Fallback to dumb BM25 search — no chunk_id available for raw paragraphs
     terms = [t.lower() for t in query.split() if len(t) > 2]

@@ -47,6 +47,8 @@ class AuditTrail:
     tools_called: int = 0
     llm_calls: int = 0
     execution_time_s: float = 0.0
+    # Full tool results (not serialised) for post-answer grounding checks.
+    tool_outputs: list[str] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict:
         return {
@@ -473,6 +475,7 @@ class AgentV3(ABC):
             tools_called=react_result.tools_called,
             llm_calls=react_result.total_llm_calls,
             execution_time_s=elapsed,
+            tool_outputs=[c["result"] for c in tools.call_log],
         )
 
         # ── Memory: persist high-confidence investigation patterns ──

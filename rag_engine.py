@@ -913,6 +913,19 @@ def query(
     """
     collection = get_collection(ticker)
 
+    # Nothing ingested but filings were fetched on demand for this ticker →
+    # lexical search over those, under the same temporal filters.
+    if collection.count() == 0:
+        from live_filings import peek_live_corpus
+        live = peek_live_corpus(ticker)
+        if live is not None and live.chunks:
+            return live.search(
+                question, top_k=top_k, min_year=min_year,
+                target_fiscal_period=target_fiscal_period,
+                target_fiscal_year=target_fiscal_year,
+                doc_types=[doc_type_filter] if isinstance(doc_type_filter, str) else doc_type_filter,
+            )
+
     # Build metadata filter
     where_filter = {}
     if doc_type_filter:

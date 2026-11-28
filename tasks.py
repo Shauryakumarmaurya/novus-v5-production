@@ -286,12 +286,21 @@ def generate_financial_report_from_rag(ticker):
         # ═══════════════════════════════════════════════════════════════
         _update_progress('ingest_rag')
         stats = get_collection_stats(ticker)
+        live = None
         if stats['total_chunks'] == 0:
-            raise ValueError(
-                f"No documents found for ticker {ticker} in RAG store. "
-                f"Please ingest documents first via /ingest_local."
-            )
-        logger.info(f"[RAG-Only] Found {stats['total_chunks']} chunks for {ticker}")
+            # No ingested documents → fetch the latest filings on demand
+            # (Screener-linked BSE/NSE PDFs + NSE announcements).
+            from live_filings import get_live_corpus
+            live = get_live_corpus(ticker)
+            if not live.chunks:
+                raise ValueError(
+                    f"No documents found for ticker {ticker} in RAG store, and live filings "
+                    f"could not be fetched ({live.error or 'none listed on Screener/NSE'}). "
+                    f"Please ingest documents via /ingest_local."
+                )
+            logger.info(f"[RAG-Only] No ingested chunks for {ticker}; using {len(live.chunks)} live filing chunks: {live.source_note()}")
+        else:
+            logger.info(f"[RAG-Only] Found {stats['total_chunks']} chunks for {ticker}")
 
         # ═══════════════════════════════════════════════════════════════
         # FETCH FINANCIAL DATA (first — needed to infer the active fiscal
@@ -344,7 +353,10 @@ def generate_financial_report_from_rag(ticker):
         def _build_transcript(target_years):
             parts, seen = [], set()
             for q in key_queries:
-                results = rag_query(ticker, q, top_k=5, target_fiscal_year=target_years)
+                if live is not None:
+                    results = live.search(q, top_k=5, target_fiscal_year=target_years)
+                else:
+                    results = rag_query(ticker, q, top_k=5, target_fiscal_year=target_years)
                 for r in results:
                     if not r.get('chunk_id'):
                         continue  # synthetic "Data Unavailable" hit — skip
@@ -416,6 +428,14 @@ def generate_financial_report_from_rag(ticker):
         _update_progress('assemble')
         logger.info("[Pipeline] Assembling final Novus report...")
 
+        if live is not None and state.final_report:
+            state.final_report = (
+                f"> **Live filings mode:** {ticker} has no documents in the Novus vector store. "
+                f"This report is grounded in Screener.in financial tables and filings fetched on demand "
+                f"({live.source_note()}). Ingest documents for full-depth analysis.\n\n"
+                + state.final_report
+            )
+
         agent_outputs, triage_result, forensic_scorecard, evasion_data, agent_trails_summary = build_ui_payloads(state)
         verdict_payload = build_verdict_payload(state)
 
@@ -442,6 +462,11 @@ def generate_financial_report_from_rag(ticker):
             "fiscal_period": getattr(state, "fiscal_period", None),
             "signal_payload": state.signal_payload.model_dump() if getattr(state, "signal_payload", None) else None,
             "data_ingestion_completeness": getattr(state, "data_ingestion_completeness", 1.0),
+            "source_mode": "live_filings" if live is not None else "rag",
+            "live_sources": [
+                {"label": d.label, "doc_type": d.doc_type, "url": d.url, "status": d.status}
+                for d in live.documents
+            ] if live is not None else None,
             "status": "completed"
         }
         _persist_report_cache(ticker, state, report_data)

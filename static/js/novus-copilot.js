@@ -149,7 +149,7 @@
                 if (sourcesData && sourcesData.length > 0) {
                     const srcDiv = document.createElement('div');
                     srcDiv.className = 'chat-sources mt-3 border-t border-base-border pt-2';
-                    srcDiv.innerHTML = '> SOURCES: ' + sourcesData.map(s => `<span class="text-accent-brand text-xs mr-2 cursor-help" title="${s.section || ''}">${s.filename} <span class="text-txt-dim">(${s.doc_type})</span></span>`).join('');
+                    srcDiv.innerHTML = '> SOURCES: ' + sourcesData.map(sourceChip).join('');
                     msgDiv.appendChild(srcDiv);
                 }
                 
@@ -190,6 +190,16 @@
         }
 
         function escapeHtml(text) { const d = document.createElement('div'); d.textContent = text; return d.innerHTML; }
+
+        function sourceChip(s) {
+            const page = s.page ? ` p.${escapeHtml(String(s.page))}` : '';
+            const mark = s.verified === true ? ' <span class="text-txt-dim" title="Quote verified verbatim">[quote ✓]</span>'
+                : s.verified === false ? ' <span class="text-txt-dim" title="Quote not found in source">[quote unverified]</span>' : '';
+            const label = `${escapeHtml(s.filename || '')}${page} <span class="text-txt-dim">(${escapeHtml(s.doc_type || '')})</span>${mark}`;
+            const safeUrl = /^https?:\/\//i.test(s.url || '') ? escapeHtml(s.url).replace(/"/g, '&quot;') : '';
+            const inner = safeUrl ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
+            return `<span class="text-accent-brand text-xs mr-2 cursor-help" title="${escapeHtml(s.section || '').replace(/"/g, '&quot;')}">${inner}</span>`;
+        }
 
         // Wire up Evasion Likelihood heading click
         document.getElementById('evasion-heading').addEventListener('click', function() {

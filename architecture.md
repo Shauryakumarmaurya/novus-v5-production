@@ -107,6 +107,17 @@ flowchart TB
 - **No silent unfilter:** If the filtered query returns **zero** documents (or the query errors), the engine returns a single synthetic hit whose `text` is **`Data Unavailable for this specific fiscal period.`** It does **not** drop temporal filters and return semantically similar chunks from the wrong fiscal window.
 - `min_year` remains for backward compatibility; **preferred** API for new code is `target_fiscal_period` (and matching `target_fiscal_year` / `target_fiscal_quarter` when callers split the period) aligned with orchestrator-inferred period (see below).
 
+### Live filings fallback (tickers with zero ingested chunks)
+
+- `live_filings.py` (adapted from FINN's document discovery): Screener's `#documents` section → latest annual report + one concall transcript per quarter (BSE/NSE-hosted copies preferred), downloaded through an SSRF-guarded, host-allowlisted client (exchange archives + the IR hosts Screener itself links), extracted per page with PyMuPDF, chunked into page-pinned windows. Recent NSE corporate announcements are indexed alongside. Cached in memory and `data/live_corpus/<TICKER>.json` (24h TTL).
+- Retrieval is lexical (BM25), so no Voyage key is needed. `rag_engine.query` delegates to the loaded live corpus when the ticker's collection is empty, under the **same temporal filters** and the same "Data Unavailable" zero-hit contract.
+- `/api/v1/chat` and `generate_financial_report_from_rag` build the corpus instead of failing with "ingest first"; answers and reports carry a **Live filings mode** banner and the chat `meta` event reports `source_mode`.
+- Optional: `LIVE_DOCS_AUTO_INGEST=1` plus a Voyage key also ingests the fetched PDFs into Chroma in the background.
+
+### Post-answer grounding (`core/grounding.py`)
+
+- Copilot citations carry a verbatim `quote`; each is checked against the cited passage (ellipsis-joined fragments allowed, FINN rules). Every figure in the answer must appear in a tool result from this turn (1% tolerance, crore/lakh/bps scaling). Failures are appended to the answer as a *Grounding check* note, never silently dropped.
+
 ### Orchestrator alignment
 
 - `cio_orchestrator._infer_fiscal_period(financial_tables)` derives the active period (e.g. latest quarter column on Screener-style tables → `Qn_FYyy`, else annual `FYyy`).

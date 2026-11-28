@@ -52,6 +52,7 @@ from llm_clients import client, deepseek_model_name
 from rag_engine import get_collection_stats
 from rag_engine import ingest_documents
 from rag_engine import query as rag_query, get_collection_stats
+from core.grounding import unsupported_numbers, verify_citations
 try:
     pass
     WEASYPRINT_AVAILABLE = True
@@ -391,11 +392,15 @@ def chat():
         return jsonify({"error": "Question cannot be empty"}), 400
 
     try:
-        # Check if we have data for this ticker FIRST (fast fail)
+        from live_filings import get_live_corpus, valid_symbol
+
+        # No ingested documents → answer from filings fetched on demand
+        # (Screener-linked BSE/NSE PDFs + NSE announcements) instead of failing.
         stats = get_collection_stats(ticker)
-        if stats['total_chunks'] == 0:
+        live_mode = stats['total_chunks'] == 0
+        if live_mode and not valid_symbol(ticker):
             return jsonify({
-                "answer": f"No documents found for **{ticker}** in the RAG store. Please ingest documents first using the /ingest_local endpoint.",
+                "answer": f"**{ticker}** is not a valid NSE symbol, and no documents for it are ingested.",
                 "sources": [],
                 "chunks_used": 0
             })
@@ -412,7 +417,13 @@ def chat():
                     yield from _stream_conversational(ticker, question, history)
                     return
 
-                yield from _stream_agent_answer(ticker, question, history)
+                live = None
+                if live_mode:
+                    yield f"data: {json.dumps({'type': 'content', 'text': f'> [Live] No ingested documents for {ticker}; fetching filings from Screener.in, BSE and NSE…\n\n'})}\n\n"
+                    live = get_live_corpus(ticker)
+                    yield f"data: {json.dumps({'type': 'content', 'text': f'> [Live] Indexed {len(live.chunks)} passages: {live.source_note()}\n\n'})}\n\n"
+
+                yield from _stream_agent_answer(ticker, question, history, live=live)
 
             except GeneratorExit:
                 logger.info("[Chat] Client disconnected during SSE stream.")
@@ -482,7 +493,7 @@ def _stream_conversational(ticker: str, question: str, history: list) -> "__impo
     yield "data: [DONE]\n\n"
 
 
-def _stream_agent_answer(ticker: str, question: str, history: list) -> "__import__('typing').Iterator[str]":
+def _stream_agent_answer(ticker: str, question: str, history: list, live=None) -> "__import__('typing').Iterator[str]":
     """Run CopilotAgentV3 in a background thread and stream ReAct progress +
     the final answer back over SSE. No retry loop, no entailment critic — the
     agent's tool calls ARE the grounding mechanism."""
@@ -594,6 +605,17 @@ def _stream_agent_answer(ticker: str, question: str, history: list) -> "__import
     answer = (findings.get("answer") or "").strip()
     citations = findings.get("citations") or []
     tools_used = findings.get("tools_used") or []
+    tool_outputs = (trail.tool_outputs if trail else []) or []
+
+    seen_passages = _passages_from_tool_outputs(tool_outputs)
+
+    def chunk_text(chunk_id: str):
+        page = live.page_text(chunk_id) if live is not None else None
+        return page if page is not None else seen_passages.get(chunk_id, {}).get("text")
+
+    citations = verify_citations(citations, chunk_text)
+    if live is not None and not citations:
+        citations = [{"chunk_id": cid} for cid in seen_passages if live.get_chunk(cid)]
 
     # Derive sources payload for the frontend from either citations[] or the
     # reasoning chain's tool observations (best-effort).
@@ -602,22 +624,30 @@ def _stream_agent_answer(ticker: str, question: str, history: list) -> "__import
     for c in citations:
         if not isinstance(c, dict):
             continue
-        doc_id = c.get("doc_id") or c.get("filename") or ""
         chunk_id = c.get("chunk_id") or ""
+        chunk = live.get_chunk(chunk_id) if live is not None and chunk_id else None
+        doc_id = (chunk.label if chunk else None) or c.get("doc_id") or c.get("filename") or ""
         key = f"{doc_id}|{chunk_id}"
         if not doc_id or key in seen_keys:
             continue
         seen_keys.add(key)
         sources.append({
             "filename": doc_id,
-            "doc_type": c.get("doc_type", "unknown"),
+            "doc_type": chunk.doc_type if chunk else c.get("doc_type", "unknown"),
             "section": c.get("section", ""),
             "chunk_id": chunk_id,
-            "page": c.get("page"),
+            "page": chunk.page if chunk else c.get("page"),
+            "url": chunk.url if chunk else seen_passages.get(chunk_id, {}).get("url"),
+            "verified": c.get("verified"),
             "relevance": 1.0,
         })
 
-    yield f"data: {json.dumps({'type': 'meta', 'sources': sources[:5], 'chunks_used': len(sources), 'ticker': ticker, 'tools_used': tools_used[:10]})}\n\n"
+    unsupported, checked = unsupported_numbers(answer, tool_outputs) if answer else ([], 0)
+    bad_quotes = sum(1 for c in citations if isinstance(c, dict) and c.get("verified") is False)
+    grounding = {"figures_checked": checked, "unsupported_figures": unsupported, "unverified_citations": bad_quotes}
+    source_mode = "rag" if live is None else ("live_filings" if live.chunks else "tables_only")
+
+    yield f"data: {json.dumps({'type': 'meta', 'sources': sources[:5], 'chunks_used': len(sources), 'ticker': ticker, 'tools_used': tools_used[:10], 'source_mode': source_mode, 'grounding': grounding})}\n\n"
     yield f"data: {json.dumps({'type': 'clear'})}\n\n"
 
     # Fallback text if the agent failed to produce a valid answer JSON
@@ -628,11 +658,61 @@ def _stream_agent_answer(ticker: str, question: str, history: list) -> "__import
             "red flags in the FY24 numbers?' or 'Has management's demand "
             "commentary shifted across quarters?'"
         )
+    else:
+        answer += _grounding_footer(grounding)
+    if live is not None:
+        answer = _live_mode_banner(ticker, live) + answer
 
     for i in range(0, len(answer), 20):
         yield f"data: {json.dumps({'type': 'content', 'text': answer[i:i+20]})}\n\n"
         _time.sleep(0.02)
     yield "data: [DONE]\n\n"
+
+
+def _passages_from_tool_outputs(tool_outputs: list) -> dict:
+    """chunk_id -> {text, url} for every passage a tool returned this turn."""
+    seen: dict = {}
+    for out in tool_outputs:
+        try:
+            parsed = json.loads(out)
+        except (TypeError, ValueError):
+            continue
+        for item in parsed if isinstance(parsed, list) else [parsed]:
+            if isinstance(item, dict) and item.get("chunk_id"):
+                seen.setdefault(item["chunk_id"], {
+                    "text": item.get("passage") or item.get("text") or "",
+                    "url": item.get("url"),
+                })
+    return seen
+
+
+def _grounding_footer(grounding: dict) -> str:
+    notes = []
+    unsupported = grounding["unsupported_figures"]
+    if unsupported:
+        shown = ", ".join(f"`{u}`" for u in unsupported[:8])
+        notes.append(
+            f"{len(unsupported)} of {grounding['figures_checked']} figures could not be traced to a "
+            f"tool result or fetched filing this turn ({shown}); treat them as unverified."
+        )
+    elif grounding["figures_checked"]:
+        notes.append(f"all {grounding['figures_checked']} figures trace to tool results or fetched filings.")
+    if grounding["unverified_citations"]:
+        notes.append(f"{grounding['unverified_citations']} cited quote(s) did not match the source passage verbatim.")
+    return f"\n\n---\n*Grounding check: {' '.join(notes)}*" if notes else ""
+
+
+def _live_mode_banner(ticker: str, live) -> str:
+    if live.chunks:
+        return (
+            f"> **Live filings mode:** {ticker} has no documents in the Novus vector store, so this answer "
+            f"is grounded in Screener.in financial tables and filings fetched just now ({live.source_note()}). "
+            "Ingest documents for full-depth analysis.\n\n"
+        )
+    return (
+        f"> **Tables-only mode:** {ticker} has no ingested documents and its filings could not be fetched "
+        f"({live.error or 'none listed'}), so this answer uses Screener.in financial tables only.\n\n"
+    )
 
 
 # ── RAG Local Folder Ingestion ────────────────────────────────────────────────

@@ -20,7 +20,8 @@ Design:
 import json
 
 from core.agent_base_v3 import AgentV3
-from core.tools import build_memory_tools, Tool
+from core.tools import build_live_filing_tools, build_memory_tools, Tool
+from live_filings import active_live_corpus
 
 
 class CopilotAgentV3(AgentV3):
@@ -63,9 +64,12 @@ class CopilotAgentV3(AgentV3):
             "answer numerical questions from memory.\n"
             "4. When citing a qualitative claim from a transcript, use "
             "search_document and include the returned chunk_id in your "
-            "citations[] array.\n"
+            "citations[] array, with a short quote (8-40 words) copied "
+            "character-for-character from that passage. Quotes are checked "
+            "verbatim against the source; paraphrased quotes are flagged.\n"
             "5. If a tool returns empty or data is genuinely unavailable, "
-            "say so explicitly. Do NOT fabricate to fill the gap.\n\n"
+            "say so explicitly. Do NOT fabricate to fill the gap. Do not "
+            "use outside knowledge about the company.\n\n"
             "TONE: institutional, concise, alpha-focused. You are not a "
             "tutorial. Surface the PM-actionable insight first, then the "
             "supporting numbers."
@@ -93,8 +97,10 @@ class CopilotAgentV3(AgentV3):
                     "pivot. [Management Inconsistency c_811 <-> c_4e2]"
                 ),
                 "citations": [
-                    {"doc_id": "annual_report_fy24.pdf", "chunk_id": "c_8f2a", "page": 42},
-                    {"doc_id": "concall_q3_fy26.pdf", "chunk_id": "c_811", "page": 7},
+                    {"doc_id": "annual_report_fy24.pdf", "chunk_id": "c_8f2a", "page": 42,
+                     "quote": "other income increased primarily on account of higher treasury yields"},
+                    {"doc_id": "concall_q3_fy26.pdf", "chunk_id": "c_811", "page": 7,
+                     "quote": "we see this as a structural maturity in some of the mass categories"},
                 ],
                 "tools_used": [
                     "get_management_inconsistencies",
@@ -111,7 +117,11 @@ class CopilotAgentV3(AgentV3):
         already registers via build_shared_tools()."""
         mem_reg = build_memory_tools(ticker)
         # ToolRegistry exposes _tools internally; pull the list and return
-        return list(mem_reg._tools.values())
+        tools = list(mem_reg._tools.values())
+        live = active_live_corpus(ticker)
+        if live is not None:
+            tools.extend(build_live_filing_tools(live))
+        return tools
 
     def build_initial_context(
         self, ticker: str, sector: str, signals: dict, doc_chars: int
@@ -127,6 +137,18 @@ class CopilotAgentV3(AgentV3):
         ]
         if fiscal_period:
             parts.append(f"Current fiscal period context: {fiscal_period}.")
+
+        live = active_live_corpus(ticker)
+        if live is not None:
+            parts.append(
+                "\nSOURCE MODE: LIVE FILINGS. This company has no documents in "
+                "the Novus vector store. search_document searches filings "
+                f"fetched just now: {live.source_note()}. "
+                "get_recent_announcements lists recent NSE announcements. "
+                "Financial tables (get_metric, compute_ratio, ...) come from "
+                "Screener.in. Memory tools will likely be empty. If the "
+                "fetched filings do not cover the question, say so plainly."
+            )
 
         # Recent chat history (last 6 turns) for context
         if history:

@@ -15,6 +15,9 @@ document.addEventListener('DOMContentLoaded', () => {
             };
 
             const tickerSelect = document.getElementById('ticker');
+            const OTHER_TICKER = '__other__';
+            const customTickers = [];
+            let lastTicker = '';
 
             function populateTickers(tickers) {
                 const prev = tickerSelect.value; // repopulation must not silently reset the user's choice
@@ -28,8 +31,43 @@ document.addEventListener('DOMContentLoaded', () => {
                     optgroup.appendChild(option);
                 });
                 tickerSelect.appendChild(optgroup);
-                if (prev && tickers.includes(prev)) tickerSelect.value = prev;
+
+                // Any NSE symbol works: un-ingested companies are answered from filings fetched live.
+                const live = document.createElement('optgroup');
+                live.label = "Any NSE company (live filings)";
+                customTickers.filter(t => !tickers.includes(t)).forEach(t => {
+                    const option = document.createElement('option');
+                    option.value = t;
+                    option.textContent = t;
+                    live.appendChild(option);
+                });
+                const other = document.createElement('option');
+                other.value = OTHER_TICKER;
+                other.textContent = 'Other NSE symbol…';
+                live.appendChild(other);
+                tickerSelect.appendChild(live);
+
+                const all = tickers.concat(customTickers);
+                if (prev && all.includes(prev)) tickerSelect.value = prev;
+                lastTicker = tickerSelect.value;
             }
+
+            tickerSelect.addEventListener('change', () => {
+                if (tickerSelect.value !== OTHER_TICKER) {
+                    lastTicker = tickerSelect.value;
+                    return;
+                }
+                const symbol = (window.prompt('NSE symbol (e.g. TCS, HDFCBANK, M&M):') || '').trim().toUpperCase();
+                if (!/^[A-Z0-9&-]{1,20}$/.test(symbol)) {
+                    tickerSelect.value = lastTicker;
+                    return;
+                }
+                if (!customTickers.includes(symbol)) customTickers.push(symbol);
+                const current = Array.from(tickerSelect.querySelectorAll('optgroup:first-child option')).map(o => o.value);
+                populateTickers(current);
+                tickerSelect.value = symbol;
+                lastTicker = symbol;
+            });
 
             // Drive the universe from what's actually ingested in the RAG store;
             // fall back to the known list if the endpoint is unreachable.
